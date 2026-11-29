@@ -11,6 +11,7 @@ import android.view.textservice.SpellCheckerSession.SpellCheckerSessionListener
 import android.view.textservice.SuggestionsInfo
 import android.view.textservice.TextInfo
 import android.view.textservice.TextServicesManager
+import android.widget.TextView
 import com.jidenna.activitylog.R
 import com.jidenna.activitylog.data.ActivityEntry
 import com.jidenna.activitylog.data.AppDatabase
@@ -55,10 +56,17 @@ class LoggingKeyboardService : InputMethodService(), KeyboardView.OnKeyboardActi
     // Keep the editor info from the active field so onKey can check its action (Send/Go/Done).
     private var activeEditorInfo: EditorInfo? = null
 
+    // --- Gboard-style suggestion bar ---
+    private lateinit var suggester: WordSuggester
+    private var suggestionViewsInitialized = false
+    private lateinit var suggestionViews: List<TextView>
+    private var lastCommittedWord: String = ""
+
     override fun onCreate() {
         super.onCreate()
         val tsm = getSystemService(TEXT_SERVICES_MANAGER_SERVICE) as? TextServicesManager
         spellSession = tsm?.newSpellCheckerSession(null, Locale.getDefault(), spellListener, true)
+        suggester = WordSuggester(applicationContext)
     }
 
     override fun onDestroy() {
@@ -68,7 +76,22 @@ class LoggingKeyboardService : InputMethodService(), KeyboardView.OnKeyboardActi
     }
 
     override fun onCreateInputView(): View {
-        keyboardView = layoutInflater.inflate(R.layout.keyboard_view, null) as KeyboardView
+        val root = layoutInflater.inflate(R.layout.keyboard_view, null)
+        keyboardView = root.findViewById(R.id.keyboard_view)
+
+        suggestionViews = listOf(
+            root.findViewById(R.id.suggestion_1),
+            root.findViewById(R.id.suggestion_2),
+            root.findViewById(R.id.suggestion_3)
+        )
+        suggestionViews.forEach { tv ->
+            tv.setOnClickListener {
+                val word = tv.text.toString()
+                if (word.isNotBlank()) applySuggestion(word)
+            }
+        }
+        suggestionViewsInitialized = true
+
         lettersKeyboard = Keyboard(this, R.xml.qwerty)
         symbolsKeyboard = Keyboard(this, R.xml.qwerty_symbols)
         emojiKeyboard = Keyboard(this, R.xml.qwerty_emoji)
@@ -76,7 +99,7 @@ class LoggingKeyboardService : InputMethodService(), KeyboardView.OnKeyboardActi
         isShifted = true
         keyboardView.keyboard = lettersKeyboard
         keyboardView.setOnKeyboardActionListener(this)
-        return keyboardView
+        return root
     }
 
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
@@ -92,7 +115,9 @@ class LoggingKeyboardService : InputMethodService(), KeyboardView.OnKeyboardActi
         currentWord.clear()
         pendingFix = null
         pendingFixForWord = null
+        lastCommittedWord = ""
         flushBuffer()
+        updateSuggestionsBar()
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
@@ -128,6 +153,7 @@ class LoggingKeyboardService : InputMethodService(), KeyboardView.OnKeyboardActi
                 ic.deleteSurroundingText(1, 0)
                 if (buffer.isNotEmpty()) buffer.deleteCharAt(buffer.length - 1)
                 if (currentWord.isNotEmpty()) currentWord.deleteCharAt(currentWord.length - 1)
+                updateSuggestionsBar()
             }
             10 -> {
                 applyAutocorrectIfAny(ic)
@@ -139,6 +165,7 @@ class LoggingKeyboardService : InputMethodService(), KeyboardView.OnKeyboardActi
                 // or explicitly has no multi-line flag. Match that here.
                 val isMultiLine = (activeEditorInfo?.inputType ?: 0) and
                         android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE != 0
+                if (currentWord.isNotEmpty()) lastCommittedWord = currentWord.toString()
                 if (!isMultiLine && action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
                     ic.performEditorAction(action)
                     buffer.append('\n')
@@ -150,14 +177,17 @@ class LoggingKeyboardService : InputMethodService(), KeyboardView.OnKeyboardActi
                     currentWord.clear()
                     flushBuffer()
                 }
+                updateSuggestionsBar()
             }
             32 -> {
                 applyAutocorrectIfAny(ic)
                 ic.commitText(" ", 1)
                 buffer.append(' ')
+                if (currentWord.isNotEmpty()) lastCommittedWord = currentWord.toString()
                 currentWord.clear()
                 pendingFix = null
                 pendingFixForWord = null
+                updateSuggestionsBar()
             }
             else -> {
                 val emoji = EMOJI_MAP[primaryCode]
@@ -182,8 +212,55 @@ class LoggingKeyboardService : InputMethodService(), KeyboardView.OnKeyboardActi
                         currentWord.clear()
                     }
                 }
+                updateSuggestionsBar()
             }
         }
+    }
+
+    /** Tapping a word in the suggestion bar commits it in place of the word being typed,
+     *  followed by a trailing space, the same way Gboard's suggestion strip works. */
+    private fun applySuggestion(word: String) {
+        val ic = currentInputConnection ?: return
+        val typed = currentWord.toString()
+        if (typed.isNotEmpty()) {
+            ic.deleteSurroundingText(typed.length, 0)
+            if (buffer.length >= typed.length) buffer.setLength(buffer.length - typed.length)
+        }
+        ic.commitText("$word ", 1)
+        buffer.append(word).append(' ')
+        lastCommittedWord = word
+        currentWord.clear()
+        pendingFix = null
+        pendingFixForWord = null
+        updateSuggestionsBar()
+    }
+
+    /** Refreshes the three suggestion-bar slots: completions of the word being typed,
+     *  or next-word predictions once a word has just been finished. The center slot
+     *  (bold) is always the best guess, same layout as Gboard's strip. */
+    private fun updateSuggestionsBar() {
+        if (!suggestionViewsInitialized) return
+        val word = currentWord.toString()
+
+        val center: String
+        val others: List<String>
+        if (word.isNotEmpty()) {
+            val fix = pendingFix?.takeIf { pendingFixForWord == word && it.isNotBlank() && it != word }
+            val completions = suggester.completionsFor(word).filter { it != word }
+            center = fix ?: completions.firstOrNull() ?: word
+            others = (listOf(word) + completions).filter { it != center }.distinct()
+        } else {
+            val preds = suggester.nextWordSuggestions(lastCommittedWord)
+            center = preds.firstOrNull().orEmpty()
+            others = preds.drop(1)
+        }
+
+        val left = others.getOrNull(0).orEmpty()
+        val right = others.getOrNull(1).orEmpty()
+        suggestionViews[0].text = left
+        suggestionViews[1].text = center
+        suggestionViews[2].text = right
+        suggestionViews.forEach { it.visibility = if (it.text.isNullOrEmpty()) View.INVISIBLE else View.VISIBLE }
     }
 
     /** Swap letter keys between upper/lower case based on isShifted. */
@@ -236,6 +313,7 @@ class LoggingKeyboardService : InputMethodService(), KeyboardView.OnKeyboardActi
                 pendingFix = null
                 pendingFixForWord = null
             }
+            updateSuggestionsBar()
         }
     }
 
