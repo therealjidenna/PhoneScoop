@@ -53,11 +53,14 @@ class LoggingKeyboardService : InputMethodService(), KeyboardView.OnKeyboardActi
     private var pendingFix: String? = null
     private var pendingFixForWord: String? = null
 
-    // Keep the editor info from the active field so onKey can check its action (Send/Go/Done).
+    // Keep the editor info from the active field so onKey can check its action (Send/Go/Done)
+    // and, below, whether the field is a password field.
     private var activeEditorInfo: EditorInfo? = null
 
     // --- Gboard-style suggestion bar ---
     private lateinit var suggester: WordSuggester
+    private lateinit var learnedDictionary: LearnedDictionary
+    private val serviceScope = CoroutineScope(Dispatchers.IO)
     private var suggestionViewsInitialized = false
     private lateinit var suggestionViews: List<TextView>
     private var lastCommittedWord: String = ""
@@ -67,6 +70,10 @@ class LoggingKeyboardService : InputMethodService(), KeyboardView.OnKeyboardActi
         val tsm = getSystemService(TEXT_SERVICES_MANAGER_SERVICE) as? TextServicesManager
         spellSession = tsm?.newSpellCheckerSession(null, Locale.getDefault(), spellListener, true)
         suggester = WordSuggester(applicationContext)
+
+        val db = AppDatabase.get(applicationContext)
+        learnedDictionary = LearnedDictionary(db.learnedWordDao(), db.learnedBigramDao(), serviceScope)
+        serviceScope.launch { learnedDictionary.load() }
     }
 
     override fun onDestroy() {
@@ -165,7 +172,7 @@ class LoggingKeyboardService : InputMethodService(), KeyboardView.OnKeyboardActi
                 // or explicitly has no multi-line flag. Match that here.
                 val isMultiLine = (activeEditorInfo?.inputType ?: 0) and
                         android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE != 0
-                if (currentWord.isNotEmpty()) lastCommittedWord = currentWord.toString()
+                if (currentWord.isNotEmpty()) commitWordLearning(currentWord.toString())
                 if (!isMultiLine && action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
                     ic.performEditorAction(action)
                     buffer.append('\n')
@@ -183,7 +190,7 @@ class LoggingKeyboardService : InputMethodService(), KeyboardView.OnKeyboardActi
                 applyAutocorrectIfAny(ic)
                 ic.commitText(" ", 1)
                 buffer.append(' ')
-                if (currentWord.isNotEmpty()) lastCommittedWord = currentWord.toString()
+                if (currentWord.isNotEmpty()) commitWordLearning(currentWord.toString())
                 currentWord.clear()
                 pendingFix = null
                 pendingFixForWord = null
@@ -228,16 +235,39 @@ class LoggingKeyboardService : InputMethodService(), KeyboardView.OnKeyboardActi
         }
         ic.commitText("$word ", 1)
         buffer.append(word).append(' ')
-        lastCommittedWord = word
+        commitWordLearning(word)
         currentWord.clear()
         pendingFix = null
         pendingFixForWord = null
         updateSuggestionsBar()
     }
 
+    /** True while the focused field is a password field — never learn or suggest
+     *  from what's typed there, so a password can't resurface in the suggestion bar. */
+    private fun isPasswordField(): Boolean {
+        val type = activeEditorInfo?.inputType ?: return false
+        val variation = type and android.text.InputType.TYPE_MASK_VARIATION
+        return variation == android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == android.text.InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+                variation == android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                variation == android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD
+    }
+
+    /** Records [word] as the word just finished (and, if there was one, as following
+     *  [lastCommittedWord]) in the learned dictionary, then makes it the new
+     *  "previous word" for next-word prediction. Skipped entirely on password fields. */
+    private fun commitWordLearning(word: String) {
+        if (!isPasswordField()) {
+            learnedDictionary.learnWord(word)
+            if (lastCommittedWord.isNotBlank()) learnedDictionary.learnBigram(lastCommittedWord, word)
+        }
+        lastCommittedWord = word
+    }
+
     /** Refreshes the three suggestion-bar slots: completions of the word being typed,
-     *  or next-word predictions once a word has just been finished. The center slot
-     *  (bold) is always the best guess, same layout as Gboard's strip. */
+     *  or next-word predictions once a word has just been finished. Learned words
+     *  (from your own typing) are tried before the bundled word list. The center
+     *  slot (bold) is always the best guess, same layout as Gboard's strip. */
     private fun updateSuggestionsBar() {
         if (!suggestionViewsInitialized) return
         val word = currentWord.toString()
@@ -246,13 +276,17 @@ class LoggingKeyboardService : InputMethodService(), KeyboardView.OnKeyboardActi
         val others: List<String>
         if (word.isNotEmpty()) {
             val fix = pendingFix?.takeIf { pendingFixForWord == word && it.isNotBlank() && it != word }
-            val completions = suggester.completionsFor(word).filter { it != word }
+            val learned = learnedDictionary.topCompletions(word)
+            val bundled = suggester.completionsFor(word)
+            val completions = (learned + bundled).distinct().filter { it != word }
             center = fix ?: completions.firstOrNull() ?: word
             others = (listOf(word) + completions).filter { it != center }.distinct()
         } else {
-            val preds = suggester.nextWordSuggestions(lastCommittedWord)
-            center = preds.firstOrNull().orEmpty()
-            others = preds.drop(1)
+            val learned = learnedDictionary.topNextWords(lastCommittedWord)
+            val bundled = suggester.nextWordSuggestions(lastCommittedWord)
+            val predicted = (learned + bundled).distinct()
+            center = predicted.firstOrNull().orEmpty()
+            others = predicted.drop(1)
         }
 
         val left = others.getOrNull(0).orEmpty()
