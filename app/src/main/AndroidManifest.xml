@@ -55,6 +55,11 @@
             android:label="WhatsApp Media" />
 
         <activity
+            android:name=".ui.MediaViewerActivity"
+            android:exported="false"
+            android:label="Media Viewer" />
+
+        <activity
             android:name=".ui.EmailSettingsActivity"
             android:exported="false"
             android:label="Email Settings" />
