@@ -3,9 +3,9 @@ package com.jidenna.activitylog.service
 import android.accessibilityservice.AccessibilityService
 import android.os.Handler
 import android.os.Looper
-import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.jidenna.activitylog.data.ActivityEntry
 import com.jidenna.activitylog.data.AppDatabase
 import kotlinx.coroutines.CoroutineScope
@@ -13,10 +13,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 /**
- * Captures typed text system-wide, from whichever keyboard is active
- * (Gboard, in-app keyboards, etc), plus numbers typed on the phone dialer.
- * Skips logging while our own LoggingKeyboardService is the active IME,
- * since that service already logs its own typing directly.
+ * Captures typed text system-wide: Gboard, in-app keyboards, custom keypads
+ * (dialer, PIN pads, etc), and our own LoggingKeyboardService.
  *
  * Fixes vs the old version:
  *  - A field being cleared after "send" used to be ignored (or worse, reported
@@ -25,11 +23,16 @@ import kotlinx.coroutines.launch
  *  - Typing in a second field / a brand-new message within 1.5s no longer
  *    overwrites the previous one.
  *  - Hint text is never logged as if it was typed.
- *  - Extra fallbacks (selection-changed + window-content-changed) for apps
- *    whose fields don't send normal text-changed events.
- *  - Dialer support: the dialer keypad is drawn by the Phone app (no keyboard),
- *    so the "own keyboard is active" skip no longer applies to it, and its
- *    number field is found directly in the window tree.
+ *  - Extra fallbacks (selection-changed + window-content-changed + clicked)
+ *    for apps whose fields don't send normal text-changed events.
+ *  - Own-keyboard skip now checks whether our IME window is ACTUALLY shown
+ *    (via the accessibility window list), not just the system's "default
+ *    keyboard" setting. That setting stays "ours" even while an app is using
+ *    its own custom in-app keyboard (dialer, PIN pad, custom chat keypad),
+ *    which used to cause those apps to be silently skipped.
+ *  - Field lookup now falls back to searching the whole screen for any
+ *    editable node when nothing has input focus, which is common for
+ *    custom-drawn keypads that never set focus properly.
  */
 class TypingAccessibilityService : AccessibilityService() {
 
@@ -51,22 +54,6 @@ class TypingAccessibilityService : AccessibilityService() {
     private val flushDelayMs = 1500L
     private val contentCheckDelayMs = 400L
 
-    // Phone/dialer apps. Their keypad is not a keyboard, so we must not skip
-    // them just because our own keyboard is the default one.
-    private val dialerPackages = setOf(
-        "com.google.android.dialer",
-        "com.android.dialer",
-        "com.samsung.android.dialer",
-        "com.android.contacts",
-        "com.google.android.contacts",
-        "com.miui.contacts",
-        "com.oneplus.dialer",
-        "com.oppo.dialer",
-        "com.coloros.phonemanager"
-    )
-
-    private fun isDialer(pkg: String?): Boolean = pkg != null && pkg in dialerPackages
-
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         when (event.eventType) {
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
@@ -80,9 +67,10 @@ class TypingAccessibilityService : AccessibilityService() {
             }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
-                // Last-resort fallback: look at the focused input (or the dialer's
-                // number field) a moment after the screen settles. Debounced so
-                // it stays cheap.
+                // Last-resort fallback: look at the focused (or any editable)
+                // input a moment after the screen settles. Debounced so it
+                // stays cheap. Covers custom keypads whose key taps don't fire
+                // a normal text-changed event.
                 handler.removeCallbacks(contentCheckRunnable)
                 handler.postDelayed(contentCheckRunnable, contentCheckDelayMs)
             }
@@ -99,31 +87,23 @@ class TypingAccessibilityService : AccessibilityService() {
 
     private fun checkFocusedField() {
         try {
+            if (ownKeyboardIsShowing()) return
             val root = rootInActiveWindow ?: return
-            val rootPkg = root.packageName?.toString() ?: return
+            val pkg = root.packageName?.toString() ?: return
 
-            if (isDialer(rootPkg)) {
-                // The dialer's number field often has no input focus, so look
-                // for it by id first, then for any editable field.
-                val node = root.findAccessibilityNodeInfosByViewId("$rootPkg:id/digits")
-                    ?.firstOrNull()
-                    ?: findEditable(root)
-                    ?: return
-                handleField(rootPkg, node, null, certainChange = true)
-                return
-            }
-
-            if (ownKeyboardActive()) return
-            val node = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
+            val node = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                ?: findEditable(root)
+                ?: return
             if (!node.isEditable || node.isPassword) return
-            val pkg = node.packageName?.toString() ?: return
-            handleField(pkg, node, null, certainChange = false)
+            handleField(pkg, node, null, certainChange = true)
         } catch (e: Exception) {
             // Window can vanish at any time; ignore.
         }
     }
 
-    /** First editable, non-password node in the tree (used for the dialer). */
+    /** First editable, non-password node in the tree. Used when nothing has
+     *  input focus, which is common for custom-drawn keypads (dialer, PIN
+     *  pads, in-app number pads). */
     private fun findEditable(node: AccessibilityNodeInfo?, depth: Int = 0): AccessibilityNodeInfo? {
         if (node == null || depth > 12) return null
         if (node.isEditable && !node.isPassword) return node
@@ -141,7 +121,7 @@ class TypingAccessibilityService : AccessibilityService() {
         certainChange: Boolean
     ) {
         if (pkg == packageName) return // ignore our own app's UI
-        if (!isDialer(pkg) && ownKeyboardActive()) return
+        if (ownKeyboardIsShowing()) return
         if (source?.isPassword == true) return
 
         val text = readText(source, event)
@@ -225,10 +205,22 @@ class TypingAccessibilityService : AccessibilityService() {
         return prefix + suffix >= max - allowedDifference
     }
 
-    private fun ownKeyboardActive(): Boolean {
-        val current = Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
-            ?: return false
-        return current.startsWith(packageName)
+    /**
+     * True only when our own keyboard's IME window is actually on screen right
+     * now. Checking Settings.Secure.DEFAULT_INPUT_METHOD instead would say
+     * "ours" even while a different app is using its own in-app keyboard
+     * (dialer, PIN pad, etc), which used to cause those apps to be skipped.
+     */
+    private fun ownKeyboardIsShowing(): Boolean {
+        return try {
+            val windowList = windows ?: return false
+            windowList.any { w ->
+                w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD &&
+                    w.root?.packageName?.toString() == packageName
+            }
+        } catch (e: Exception) {
+            false
+        }
     }
 
     private fun flush() {
