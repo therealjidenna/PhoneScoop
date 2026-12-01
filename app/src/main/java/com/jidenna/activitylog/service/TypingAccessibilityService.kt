@@ -14,17 +14,24 @@ import kotlinx.coroutines.launch
 
 /**
  * Captures typed text system-wide: Gboard, in-app keyboards, custom keypads
- * (dialer, PIN pads, etc), and our own LoggingKeyboardService.
+ * (dialer, PIN pads, display-only keypads), and our own LoggingKeyboardService.
  *
- * DEBUG_RAW_CAPTURE (temporary): when true, any app whose field we can't
- * read normally (blank text, not editable, etc) gets a raw diagnostic entry
- * logged instead, type = "debug_raw", so we can see exactly what Android is
- * handing over for that app's custom keyboard. Set back to false once done.
+ * Latest fix: some custom keypads show what you typed in a plain TextView
+ * (not a real EditText), so isEditable is always false there. The old
+ * fallback only looked for isEditable nodes and found nothing on those
+ * screens. Now, when no true input field exists, we watch every text node
+ * on screen and log whichever one's text actually changes — static labels
+ * (button digits) never change so they're harmless noise-wise.
+ *
+ * DEBUG_RAW_CAPTURE: when true, logs a "debug_raw" entry for any app screen
+ * where literally no node exposes any text at all to accessibility — that's
+ * the one case nothing can fix (canvas-drawn digits with no accessible text).
+ * Leave this false unless diagnosing a specific app.
  */
 class TypingAccessibilityService : AccessibilityService() {
 
     companion object {
-        private const val DEBUG_RAW_CAPTURE = true
+        private const val DEBUG_RAW_CAPTURE = false
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -36,6 +43,11 @@ class TypingAccessibilityService : AccessibilityService() {
 
     private var baselineKey: String? = null
     private var baselineText: String = ""
+
+    // Tracks last-seen text per node, keyed loosely, so we can tell a real
+    // display-field change from a static button label.
+    private val lastSeenText = mutableMapOf<String, String>()
+    private val reportedNoTextApps = mutableSetOf<String>()
 
     private val flushRunnable = Runnable { flush() }
     private val contentCheckRunnable = Runnable { checkFocusedField() }
@@ -52,14 +64,7 @@ class TypingAccessibilityService : AccessibilityService() {
                 val pkg = event.packageName?.toString() ?: return
                 handleField(pkg, event.source, event, certainChange = false)
             }
-            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
-                val pkg = event.packageName?.toString()
-                if (DEBUG_RAW_CAPTURE && pkg != null && pkg != packageName && !ownKeyboardIsShowing()) {
-                    logRawDebug(pkg, event.source, event, "clicked")
-                }
-                handler.removeCallbacks(contentCheckRunnable)
-                handler.postDelayed(contentCheckRunnable, contentCheckDelayMs)
-            }
+            AccessibilityEvent.TYPE_VIEW_CLICKED,
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
                 handler.removeCallbacks(contentCheckRunnable)
                 handler.postDelayed(contentCheckRunnable, contentCheckDelayMs)
@@ -79,30 +84,64 @@ class TypingAccessibilityService : AccessibilityService() {
             val pkg = root.packageName?.toString() ?: return
             if (pkg == packageName) return
 
-            val node = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findEditable(root)
+            val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findEditable(root)
+            if (focused != null && focused.isEditable && !focused.isPassword) {
+                handleField(pkg, focused, null, certainChange = true)
+                return
+            }
 
-            if (node == null) {
-                if (DEBUG_RAW_CAPTURE) logRawDebug(pkg, root, null, "no-editable-found")
-                return
+            // No real EditText-style field: watch every text node for a change.
+            val foundAnyText = scanForTextChanges(pkg, root)
+            if (!foundAnyText && DEBUG_RAW_CAPTURE && pkg !in reportedNoTextApps) {
+                reportedNoTextApps.add(pkg)
+                logRawDebug(pkg, "no-text-nodes-anywhere-on-screen")
             }
-            if (!node.isEditable || node.isPassword) {
-                if (DEBUG_RAW_CAPTURE) logRawDebug(pkg, node, null, "found-but-not-editable")
-                return
-            }
-            handleField(pkg, node, null, certainChange = true)
         } catch (e: Exception) {
             // Window can vanish at any time; ignore.
         }
     }
 
     private fun findEditable(node: AccessibilityNodeInfo?, depth: Int = 0): AccessibilityNodeInfo? {
-        if (node == null || depth > 12) return null
+        if (node == null || depth > 20) return null
         if (node.isEditable && !node.isPassword) return node
         for (i in 0 until node.childCount) {
             val found = findEditable(node.getChild(i), depth + 1)
             if (found != null) return found
         }
         return null
+    }
+
+    /**
+     * Walks every node on screen. For each one that exposes non-empty text,
+     * compares it against what we last saw for that same node. If it changed,
+     * treats it as newly "typed" text. Returns true if at least one text node
+     * existed anywhere (used only to detect the hard no-accessible-text case).
+     */
+    private fun scanForTextChanges(pkg: String, node: AccessibilityNodeInfo?, depth: Int = 0): Boolean {
+        if (node == null || depth > 25) return false
+        var foundAny = false
+
+        if (!node.isPassword) {
+            val raw = node.text?.toString()
+            if (!raw.isNullOrEmpty()) {
+                val hint = node.hintText?.toString()
+                val text = if (!hint.isNullOrEmpty() && raw == hint) "" else raw
+                if (text.isNotEmpty()) {
+                    foundAny = true
+                    val key = "$pkg|${node.viewIdResourceName.orEmpty()}|${node.className}|${node.childCount}"
+                    val prev = lastSeenText[key]
+                    if (prev != null && prev != text) {
+                        handleField(pkg, node, null, certainChange = true)
+                    }
+                    lastSeenText[key] = text
+                }
+            }
+        }
+
+        for (i in 0 until node.childCount) {
+            if (scanForTextChanges(pkg, node.getChild(i), depth + 1)) foundAny = true
+        }
+        return foundAny
     }
 
     private fun handleField(
@@ -133,7 +172,6 @@ class TypingAccessibilityService : AccessibilityService() {
 
         if (text.isBlank()) {
             if (key == pendingFieldKey) flush()
-            else if (DEBUG_RAW_CAPTURE) logRawDebug(pkg, source, event, "blank-text")
             return
         }
 
@@ -194,26 +232,13 @@ class TypingAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** Logs what Android actually gave us for a field we couldn't read normally,
-     *  so we can see why (not editable, no text, hidden from accessibility, etc). */
-    private fun logRawDebug(pkg: String, node: AccessibilityNodeInfo?, event: AccessibilityEvent?, reason: String) {
-        val summary = buildString {
-            append("reason=").append(reason)
-            append(" class=").append((node?.className ?: event?.className)?.toString().orEmpty())
-            append(" viewId=").append(node?.viewIdResourceName.orEmpty())
-            append(" editable=").append(node?.isEditable)
-            append(" important=").append(node?.isImportantForAccessibility)
-            append(" visible=").append(node?.isVisibleToUser)
-            append(" text='").append(node?.text).append("'")
-            append(" hint='").append(node?.hintText).append("'")
-            append(" eventText='").append(event?.text?.joinToString()).append("'")
-        }
+    private fun logRawDebug(pkg: String, reason: String) {
         scope.launch {
             AppDatabase.get(applicationContext).activityDao().insert(
                 ActivityEntry(
                     type = "debug_raw",
                     source = pkg,
-                    content = summary,
+                    content = reason,
                     timestamp = System.currentTimeMillis()
                 )
             )
