@@ -16,36 +16,24 @@ import kotlinx.coroutines.launch
  * Captures typed text system-wide: Gboard, in-app keyboards, custom keypads
  * (dialer, PIN pads, etc), and our own LoggingKeyboardService.
  *
- * Fixes vs the old version:
- *  - A field being cleared after "send" used to be ignored (or worse, reported
- *    as the hint text, e.g. "Message"), which overwrote the real message and
- *    lost it. Now a cleared field saves what was in it immediately.
- *  - Typing in a second field / a brand-new message within 1.5s no longer
- *    overwrites the previous one.
- *  - Hint text is never logged as if it was typed.
- *  - Extra fallbacks (selection-changed + window-content-changed + clicked)
- *    for apps whose fields don't send normal text-changed events.
- *  - Own-keyboard skip now checks whether our IME window is ACTUALLY shown
- *    (via the accessibility window list), not just the system's "default
- *    keyboard" setting. That setting stays "ours" even while an app is using
- *    its own custom in-app keyboard (dialer, PIN pad, custom chat keypad),
- *    which used to cause those apps to be silently skipped.
- *  - Field lookup now falls back to searching the whole screen for any
- *    editable node when nothing has input focus, which is common for
- *    custom-drawn keypads that never set focus properly.
+ * DEBUG_RAW_CAPTURE (temporary): when true, any app whose field we can't
+ * read normally (blank text, not editable, etc) gets a raw diagnostic entry
+ * logged instead, type = "debug_raw", so we can see exactly what Android is
+ * handing over for that app's custom keyboard. Set back to false once done.
  */
 class TypingAccessibilityService : AccessibilityService() {
+
+    companion object {
+        private const val DEBUG_RAW_CAPTURE = true
+    }
 
     private val handler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(Dispatchers.IO)
 
-    // What we are currently collecting (not saved yet)
     private var pendingPackage: String? = null
     private var pendingFieldKey: String? = null
     private var pendingText: String = ""
 
-    // Last text we saw per field, used so that taps/selection moves in a field
-    // that already has text (e.g. a URL bar) are not logged as "typed".
     private var baselineKey: String? = null
     private var baselineText: String = ""
 
@@ -61,24 +49,23 @@ class TypingAccessibilityService : AccessibilityService() {
                 handleField(pkg, event.source, event, certainChange = true)
             }
             AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED -> {
-                // Some custom fields/keyboards only send this on every keystroke.
                 val pkg = event.packageName?.toString() ?: return
                 handleField(pkg, event.source, event, certainChange = false)
             }
-            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
-                // Last-resort fallback: look at the focused (or any editable)
-                // input a moment after the screen settles. Debounced so it
-                // stays cheap. Covers custom keypads whose key taps don't fire
-                // a normal text-changed event.
+                val pkg = event.packageName?.toString()
+                if (DEBUG_RAW_CAPTURE && pkg != null && pkg != packageName && !ownKeyboardIsShowing()) {
+                    logRawDebug(pkg, event.source, event, "clicked")
+                }
+                handler.removeCallbacks(contentCheckRunnable)
+                handler.postDelayed(contentCheckRunnable, contentCheckDelayMs)
+            }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
                 handler.removeCallbacks(contentCheckRunnable)
                 handler.postDelayed(contentCheckRunnable, contentCheckDelayMs)
             }
             AccessibilityEvent.TYPE_VIEW_FOCUSED,
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
-                // Only flush when we really moved to another app. Moving between
-                // fields in the same app is handled by the field key, and the
-                // keyboard's own window opening must not cut typing in half.
                 val pkg = event.packageName?.toString()
                 if (pkg != pendingPackage) flush()
             }
@@ -90,20 +77,24 @@ class TypingAccessibilityService : AccessibilityService() {
             if (ownKeyboardIsShowing()) return
             val root = rootInActiveWindow ?: return
             val pkg = root.packageName?.toString() ?: return
+            if (pkg == packageName) return
 
-            val node = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                ?: findEditable(root)
-                ?: return
-            if (!node.isEditable || node.isPassword) return
+            val node = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findEditable(root)
+
+            if (node == null) {
+                if (DEBUG_RAW_CAPTURE) logRawDebug(pkg, root, null, "no-editable-found")
+                return
+            }
+            if (!node.isEditable || node.isPassword) {
+                if (DEBUG_RAW_CAPTURE) logRawDebug(pkg, node, null, "found-but-not-editable")
+                return
+            }
             handleField(pkg, node, null, certainChange = true)
         } catch (e: Exception) {
             // Window can vanish at any time; ignore.
         }
     }
 
-    /** First editable, non-password node in the tree. Used when nothing has
-     *  input focus, which is common for custom-drawn keypads (dialer, PIN
-     *  pads, in-app number pads). */
     private fun findEditable(node: AccessibilityNodeInfo?, depth: Int = 0): AccessibilityNodeInfo? {
         if (node == null || depth > 12) return null
         if (node.isEditable && !node.isPassword) return node
@@ -120,7 +111,7 @@ class TypingAccessibilityService : AccessibilityService() {
         event: AccessibilityEvent?,
         certainChange: Boolean
     ) {
-        if (pkg == packageName) return // ignore our own app's UI
+        if (pkg == packageName) return
         if (ownKeyboardIsShowing()) return
         if (source?.isPassword == true) return
 
@@ -131,7 +122,6 @@ class TypingAccessibilityService : AccessibilityService() {
             baselineKey = key
             baselineText = text
         } else {
-            // Selection / content events: only count it if the text really changed
             if (key != baselineKey) {
                 baselineKey = key
                 baselineText = text
@@ -142,19 +132,14 @@ class TypingAccessibilityService : AccessibilityService() {
         }
 
         if (text.isBlank()) {
-            // Field was emptied (message sent, or text deleted): save what it held.
             if (key == pendingFieldKey) flush()
+            else if (DEBUG_RAW_CAPTURE) logRawDebug(pkg, source, event, "blank-text")
             return
         }
 
-        // Nothing new (repeated content events): don't keep resetting the timer.
         if (key == pendingFieldKey && text == pendingText) return
 
-        // Moved to a different field: save the old one first.
         if (pendingFieldKey != null && key != pendingFieldKey) flush()
-
-        // Same field but totally different text (e.g. a new message started
-        // before the clear event arrived): save the old one first.
         if (pendingText.isNotEmpty() && !isContinuation(pendingText, text)) flush()
 
         pendingPackage = pkg
@@ -165,15 +150,12 @@ class TypingAccessibilityService : AccessibilityService() {
         handler.postDelayed(flushRunnable, flushDelayMs)
     }
 
-    /** Current text of the field, never the hint ("Type a message"). */
     private fun readText(source: AccessibilityNodeInfo?, event: AccessibilityEvent?): String {
         if (source?.isShowingHintText == true) return ""
         val hint = source?.hintText?.toString()
 
         var text = source?.text?.toString().orEmpty()
         if (text.isEmpty() && event != null) {
-            // Some custom views only put the text on the event. Trust it only if
-            // something was actually added (a clear event has addedCount == 0).
             if (source == null || event.addedCount > 0) {
                 text = event.text?.joinToString("").orEmpty()
             }
@@ -188,11 +170,6 @@ class TypingAccessibilityService : AccessibilityService() {
         return "$pkg|$id|$cls"
     }
 
-    /**
-     * True when [new] looks like the same text being typed / backspaced / lightly
-     * edited from [old] (autocorrect, edit in the middle), false when it is
-     * clearly something else.
-     */
     private fun isContinuation(old: String, new: String): Boolean {
         val max = minOf(old.length, new.length)
         var prefix = 0
@@ -205,12 +182,6 @@ class TypingAccessibilityService : AccessibilityService() {
         return prefix + suffix >= max - allowedDifference
     }
 
-    /**
-     * True only when our own keyboard's IME window is actually on screen right
-     * now. Checking Settings.Secure.DEFAULT_INPUT_METHOD instead would say
-     * "ours" even while a different app is using its own in-app keyboard
-     * (dialer, PIN pad, etc), which used to cause those apps to be skipped.
-     */
     private fun ownKeyboardIsShowing(): Boolean {
         return try {
             val windowList = windows ?: return false
@@ -220,6 +191,32 @@ class TypingAccessibilityService : AccessibilityService() {
             }
         } catch (e: Exception) {
             false
+        }
+    }
+
+    /** Logs what Android actually gave us for a field we couldn't read normally,
+     *  so we can see why (not editable, no text, hidden from accessibility, etc). */
+    private fun logRawDebug(pkg: String, node: AccessibilityNodeInfo?, event: AccessibilityEvent?, reason: String) {
+        val summary = buildString {
+            append("reason=").append(reason)
+            append(" class=").append((node?.className ?: event?.className)?.toString().orEmpty())
+            append(" viewId=").append(node?.viewIdResourceName.orEmpty())
+            append(" editable=").append(node?.isEditable)
+            append(" important=").append(node?.isImportantForAccessibility)
+            append(" visible=").append(node?.isVisibleToUser)
+            append(" text='").append(node?.text).append("'")
+            append(" hint='").append(node?.hintText).append("'")
+            append(" eventText='").append(event?.text?.joinToString()).append("'")
+        }
+        scope.launch {
+            AppDatabase.get(applicationContext).activityDao().insert(
+                ActivityEntry(
+                    type = "debug_raw",
+                    source = pkg,
+                    content = summary,
+                    timestamp = System.currentTimeMillis()
+                )
+            )
         }
     }
 
