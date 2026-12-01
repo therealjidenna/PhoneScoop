@@ -16,22 +16,24 @@ import kotlinx.coroutines.launch
  * Captures typed text system-wide: Gboard, in-app keyboards, custom keypads
  * (dialer, PIN pads, display-only keypads), and our own LoggingKeyboardService.
  *
- * Latest fix: some custom keypads show what you typed in a plain TextView
- * (not a real EditText), so isEditable is always false there. The old
- * fallback only looked for isEditable nodes and found nothing on those
- * screens. Now, when no true input field exists, we watch every text node
- * on screen and log whichever one's text actually changes — static labels
- * (button digits) never change so they're harmless noise-wise.
+ * Some custom keypads show what you typed in a plain TextView (not a real
+ * EditText), so isEditable is always false there. When no true input field
+ * exists, we watch every text node on screen and log whichever one's text
+ * actually changes — static labels (button digits) never change so they're
+ * harmless noise-wise.
  *
- * DEBUG_RAW_CAPTURE: when true, logs a "debug_raw" entry for any app screen
- * where literally no node exposes any text at all to accessibility — that's
- * the one case nothing can fix (canvas-drawn digits with no accessible text).
- * Leave this false unless diagnosing a specific app.
+ * Apps that render their keypad with FLAG_SECURE or draw it on a canvas with
+ * no accessible text (common in banking/fintech apps, by design, as
+ * anti-fraud hardening) cannot be captured by this or any accessibility-based
+ * approach, and this service does not attempt to work around that.
+ *
+ * DEBUG_RAW_CAPTURE: diagnostic-only. Leave false. Only turn on temporarily
+ * to see why a specific non-sensitive app's typing isn't being captured.
  */
 class TypingAccessibilityService : AccessibilityService() {
 
     companion object {
-        private const val DEBUG_RAW_CAPTURE = true
+        private const val DEBUG_RAW_CAPTURE = false
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -134,10 +136,6 @@ class TypingAccessibilityService : AccessibilityService() {
                         handleField(pkg, node, null, certainChange = true)
                     }
                     lastSeenText[key] = text
-
-                    if (DEBUG_RAW_CAPTURE) {
-                        logRawDebug(pkg, "scan: class=${node.className} viewId=${node.viewIdResourceName} text='$text'")
-                    }
                 }
             }
         }
