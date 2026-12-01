@@ -31,7 +31,7 @@ import kotlinx.coroutines.launch
 class TypingAccessibilityService : AccessibilityService() {
 
     companion object {
-        private const val DEBUG_RAW_CAPTURE = false
+        private const val DEBUG_RAW_CAPTURE = true
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -134,6 +134,10 @@ class TypingAccessibilityService : AccessibilityService() {
                         handleField(pkg, node, null, certainChange = true)
                     }
                     lastSeenText[key] = text
+
+                    if (DEBUG_RAW_CAPTURE) {
+                        logRawDebug(pkg, "scan: class=${node.className} viewId=${node.viewIdResourceName} text='$text'")
+                    }
                 }
             }
         }
