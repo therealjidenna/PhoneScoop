@@ -56,6 +56,9 @@ class MainActivity : AppCompatActivity() {
         findViewById<android.widget.Button>(R.id.btn_email_settings).setOnClickListener {
             startActivity(Intent(this, EmailSettingsActivity::class.java))
         }
+        findViewById<android.widget.Button>(R.id.btn_view_media).setOnClickListener {
+            startActivity(Intent(this, MediaGalleryActivity::class.java))
+        }
 
         findViewById<android.widget.Button>(R.id.btn_device_admin).setOnClickListener {
             val compName = android.content.ComponentName(this, com.jidenna.activitylog.service.LockDeviceAdminReceiver::class.java)
