@@ -1,6 +1,7 @@
 package com.jidenna.activitylog.service
 
 import android.accessibilityservice.AccessibilityService
+import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
@@ -16,27 +17,25 @@ import kotlinx.coroutines.launch
  * Captures typed text system-wide: Gboard, in-app keyboards, custom keypads
  * (dialer, PIN pads, display-only keypads), and our own LoggingKeyboardService.
  *
- * Some custom keypads show what you typed in a plain TextView (not a real
- * EditText), so isEditable is always false there. When no true input field
- * exists, we watch every text node on screen and log whichever one's text
- * actually changes.
- *
- * Two guards keep this from misfiring on ordinary scrollable screens (an app
- * drawer, a contact list, a feed):
- *  - Scrolling suppresses the scan for a short cooldown, since a recycled
- *    list row's text changing as you scroll looks identical to a display
- *    field's text changing as you type.
+ * Guards against false positives:
+ *  - Scrolling suppresses the scan for a short cooldown (a recycled list
+ *    row's text changing as you scroll looks identical to real typing).
  *  - A screen with more than a handful of text nodes is treated as a list,
- *    not a keypad, and is skipped entirely — real keypads only ever have a
- *    few (digits, clear button, one display line).
+ *    not a keypad, and skipped entirely.
+ *  - Each node's on-screen position is part of its identity key, and a node
+ *    is only ever compared against a COMPLETE previous pass, never against
+ *    values written earlier in the same pass. Without this, several sibling
+ *    buttons sharing no id and the same class (common in toolbars like a
+ *    screenshot editor or a smart sidebar) could collide onto the same key
+ *    and look like one field rapidly changing text as the scan walked past
+ *    each of them in turn.
  *
  * Apps that render their keypad with FLAG_SECURE or draw it on a canvas with
  * no accessible text (common in banking/fintech apps, by design, as
  * anti-fraud hardening) cannot be captured by this or any accessibility-based
  * approach, and this service does not attempt to work around that.
  *
- * DEBUG_RAW_CAPTURE: diagnostic-only. Leave false. Only turn on temporarily
- * to see why a specific non-sensitive app's typing isn't being captured.
+ * DEBUG_RAW_CAPTURE: diagnostic-only. Leave false.
  */
 class TypingAccessibilityService : AccessibilityService() {
 
@@ -56,8 +55,7 @@ class TypingAccessibilityService : AccessibilityService() {
     private var baselineKey: String? = null
     private var baselineText: String = ""
 
-    // Tracks last-seen text per node, keyed loosely, so we can tell a real
-    // display-field change from a static button label.
+    // Snapshot of text per node, as of the last COMPLETE scan pass per app.
     private val lastSeenText = mutableMapOf<String, String>()
     private val reportedNoTextApps = mutableSetOf<String>()
 
@@ -79,9 +77,6 @@ class TypingAccessibilityService : AccessibilityService() {
                 handleField(pkg, event.source, event, certainChange = false)
             }
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
-                // A scrolling list recycles row views and swaps their text,
-                // which looks identical to real typing to the scan below.
-                // Suppress the scan while this is happening.
                 lastScrollTime = System.currentTimeMillis()
                 val pkg = event.packageName?.toString()
                 if (pkg != null) clearSeenTextFor(pkg)
@@ -119,14 +114,26 @@ class TypingAccessibilityService : AccessibilityService() {
                 return
             }
 
-            // No real EditText-style field. Only scan for a changed text node
-            // if the screen looks like a small, keypad-like layout — a long
-            // list (app drawer, feed, contacts) is skipped entirely.
             val nodeCount = countTextNodes(root, 0, MAX_TEXT_NODES_FOR_SCAN + 1)
             if (nodeCount > MAX_TEXT_NODES_FOR_SCAN) return
 
-            val foundAnyText = scanForTextChanges(pkg, root)
-            if (!foundAnyText && DEBUG_RAW_CAPTURE && pkg !in reportedNoTextApps) {
+            // Collect a complete snapshot for this pass first, then compare
+            // it against the previous complete snapshot — never against
+            // values being written earlier in this same pass.
+            val snapshot = linkedMapOf<String, String>()
+            collectTextNodes(pkg, root, snapshot)
+
+            for ((key, text) in snapshot) {
+                val prev = lastSeenText[key]
+                if (prev != null && prev != text) {
+                    commitText(pkg, key, text)
+                }
+            }
+
+            clearSeenTextFor(pkg)
+            lastSeenText.putAll(snapshot)
+
+            if (snapshot.isEmpty() && DEBUG_RAW_CAPTURE && pkg !in reportedNoTextApps) {
                 reportedNoTextApps.add(pkg)
                 logRawDebug(pkg, "no-text-nodes-anywhere-on-screen")
             }
@@ -135,7 +142,6 @@ class TypingAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** Counts nodes with non-empty text, stopping early once past [cap] (perf guard). */
     private fun countTextNodes(node: AccessibilityNodeInfo?, depth: Int, cap: Int): Int {
         if (node == null || depth > 25) return 0
         var count = if (!node.text.isNullOrEmpty()) 1 else 0
@@ -157,15 +163,15 @@ class TypingAccessibilityService : AccessibilityService() {
         return null
     }
 
-    /**
-     * Walks every node on screen. For each one that exposes non-empty text,
-     * compares it against what we last saw for that same node. If it changed,
-     * treats it as newly "typed" text. Returns true if at least one text node
-     * existed anywhere (used only to detect the hard no-accessible-text case).
-     */
-    private fun scanForTextChanges(pkg: String, node: AccessibilityNodeInfo?, depth: Int = 0): Boolean {
-        if (node == null || depth > 25) return false
-        var foundAny = false
+    /** Collects every node's current text, keyed by id + class + on-screen
+     *  position, so distinct sibling nodes never collide onto one key. */
+    private fun collectTextNodes(
+        pkg: String,
+        node: AccessibilityNodeInfo?,
+        out: MutableMap<String, String>,
+        depth: Int = 0
+    ) {
+        if (node == null || depth > 25) return
 
         if (!node.isPassword) {
             val raw = node.text?.toString()
@@ -173,21 +179,18 @@ class TypingAccessibilityService : AccessibilityService() {
                 val hint = node.hintText?.toString()
                 val text = if (!hint.isNullOrEmpty() && raw == hint) "" else raw
                 if (text.isNotEmpty()) {
-                    foundAny = true
-                    val key = "$pkg|${node.viewIdResourceName.orEmpty()}|${node.className}|${node.childCount}"
-                    val prev = lastSeenText[key]
-                    if (prev != null && prev != text) {
-                        handleField(pkg, node, null, certainChange = true)
-                    }
-                    lastSeenText[key] = text
+                    val bounds = Rect()
+                    node.getBoundsInScreen(bounds)
+                    val key = "$pkg|${node.viewIdResourceName.orEmpty()}|${node.className}|" +
+                        "${bounds.left},${bounds.top},${bounds.right},${bounds.bottom}"
+                    out[key] = text
                 }
             }
         }
 
         for (i in 0 until node.childCount) {
-            if (scanForTextChanges(pkg, node.getChild(i), depth + 1)) foundAny = true
+            collectTextNodes(pkg, node.getChild(i), out, depth + 1)
         }
-        return foundAny
     }
 
     private fun handleField(
@@ -215,6 +218,15 @@ class TypingAccessibilityService : AccessibilityService() {
             if (text == baselineText) return
             baselineText = text
         }
+
+        commitText(pkg, key, text)
+    }
+
+    /** Shared ending logic: decides whether this text/key update should
+     *  start, extend, or flush the pending "typed" entry. */
+    private fun commitText(pkg: String, key: String, text: String) {
+        if (pkg == packageName) return
+        if (ownKeyboardIsShowing()) return
 
         if (text.isBlank()) {
             if (key == pendingFieldKey) flush()
