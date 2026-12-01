@@ -14,7 +14,7 @@ import kotlinx.coroutines.launch
 
 /**
  * Captures typed text system-wide, from whichever keyboard is active
- * (Gboard, in-app keyboards, etc).
+ * (Gboard, in-app keyboards, etc), plus numbers typed on the phone dialer.
  * Skips logging while our own LoggingKeyboardService is the active IME,
  * since that service already logs its own typing directly.
  *
@@ -27,6 +27,9 @@ import kotlinx.coroutines.launch
  *  - Hint text is never logged as if it was typed.
  *  - Extra fallbacks (selection-changed + window-content-changed) for apps
  *    whose fields don't send normal text-changed events.
+ *  - Dialer support: the dialer keypad is drawn by the Phone app (no keyboard),
+ *    so the "own keyboard is active" skip no longer applies to it, and its
+ *    number field is found directly in the window tree.
  */
 class TypingAccessibilityService : AccessibilityService() {
 
@@ -48,6 +51,22 @@ class TypingAccessibilityService : AccessibilityService() {
     private val flushDelayMs = 1500L
     private val contentCheckDelayMs = 400L
 
+    // Phone/dialer apps. Their keypad is not a keyboard, so we must not skip
+    // them just because our own keyboard is the default one.
+    private val dialerPackages = setOf(
+        "com.google.android.dialer",
+        "com.android.dialer",
+        "com.samsung.android.dialer",
+        "com.android.contacts",
+        "com.google.android.contacts",
+        "com.miui.contacts",
+        "com.oneplus.dialer",
+        "com.oppo.dialer",
+        "com.coloros.phonemanager"
+    )
+
+    private fun isDialer(pkg: String?): Boolean = pkg != null && pkg in dialerPackages
+
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         when (event.eventType) {
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
@@ -59,9 +78,11 @@ class TypingAccessibilityService : AccessibilityService() {
                 val pkg = event.packageName?.toString() ?: return
                 handleField(pkg, event.source, event, certainChange = false)
             }
-            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
-                // Last-resort fallback: look at the focused input a moment after
-                // the screen content settles (debounced so it stays cheap).
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                // Last-resort fallback: look at the focused input (or the dialer's
+                // number field) a moment after the screen settles. Debounced so
+                // it stays cheap.
                 handler.removeCallbacks(contentCheckRunnable)
                 handler.postDelayed(contentCheckRunnable, contentCheckDelayMs)
             }
@@ -78,14 +99,39 @@ class TypingAccessibilityService : AccessibilityService() {
 
     private fun checkFocusedField() {
         try {
+            val root = rootInActiveWindow ?: return
+            val rootPkg = root.packageName?.toString() ?: return
+
+            if (isDialer(rootPkg)) {
+                // The dialer's number field often has no input focus, so look
+                // for it by id first, then for any editable field.
+                val node = root.findAccessibilityNodeInfosByViewId("$rootPkg:id/digits")
+                    ?.firstOrNull()
+                    ?: findEditable(root)
+                    ?: return
+                handleField(rootPkg, node, null, certainChange = true)
+                return
+            }
+
             if (ownKeyboardActive()) return
-            val node = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
+            val node = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return
             if (!node.isEditable || node.isPassword) return
             val pkg = node.packageName?.toString() ?: return
             handleField(pkg, node, null, certainChange = false)
         } catch (e: Exception) {
             // Window can vanish at any time; ignore.
         }
+    }
+
+    /** First editable, non-password node in the tree (used for the dialer). */
+    private fun findEditable(node: AccessibilityNodeInfo?, depth: Int = 0): AccessibilityNodeInfo? {
+        if (node == null || depth > 12) return null
+        if (node.isEditable && !node.isPassword) return node
+        for (i in 0 until node.childCount) {
+            val found = findEditable(node.getChild(i), depth + 1)
+            if (found != null) return found
+        }
+        return null
     }
 
     private fun handleField(
@@ -95,7 +141,7 @@ class TypingAccessibilityService : AccessibilityService() {
         certainChange: Boolean
     ) {
         if (pkg == packageName) return // ignore our own app's UI
-        if (ownKeyboardActive()) return
+        if (!isDialer(pkg) && ownKeyboardActive()) return
         if (source?.isPassword == true) return
 
         val text = readText(source, event)
@@ -120,6 +166,9 @@ class TypingAccessibilityService : AccessibilityService() {
             if (key == pendingFieldKey) flush()
             return
         }
+
+        // Nothing new (repeated content events): don't keep resetting the timer.
+        if (key == pendingFieldKey && text == pendingText) return
 
         // Moved to a different field: save the old one first.
         if (pendingFieldKey != null && key != pendingFieldKey) flush()
