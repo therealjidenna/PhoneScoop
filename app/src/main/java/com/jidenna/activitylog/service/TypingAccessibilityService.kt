@@ -19,8 +19,16 @@ import kotlinx.coroutines.launch
  * Some custom keypads show what you typed in a plain TextView (not a real
  * EditText), so isEditable is always false there. When no true input field
  * exists, we watch every text node on screen and log whichever one's text
- * actually changes — static labels (button digits) never change so they're
- * harmless noise-wise.
+ * actually changes.
+ *
+ * Two guards keep this from misfiring on ordinary scrollable screens (an app
+ * drawer, a contact list, a feed):
+ *  - Scrolling suppresses the scan for a short cooldown, since a recycled
+ *    list row's text changing as you scroll looks identical to a display
+ *    field's text changing as you type.
+ *  - A screen with more than a handful of text nodes is treated as a list,
+ *    not a keypad, and is skipped entirely — real keypads only ever have a
+ *    few (digits, clear button, one display line).
  *
  * Apps that render their keypad with FLAG_SECURE or draw it on a canvas with
  * no accessible text (common in banking/fintech apps, by design, as
@@ -34,6 +42,8 @@ class TypingAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val DEBUG_RAW_CAPTURE = false
+        private const val SCROLL_COOLDOWN_MS = 1200L
+        private const val MAX_TEXT_NODES_FOR_SCAN = 25
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -51,6 +61,8 @@ class TypingAccessibilityService : AccessibilityService() {
     private val lastSeenText = mutableMapOf<String, String>()
     private val reportedNoTextApps = mutableSetOf<String>()
 
+    private var lastScrollTime = 0L
+
     private val flushRunnable = Runnable { flush() }
     private val contentCheckRunnable = Runnable { checkFocusedField() }
     private val flushDelayMs = 1500L
@@ -66,6 +78,14 @@ class TypingAccessibilityService : AccessibilityService() {
                 val pkg = event.packageName?.toString() ?: return
                 handleField(pkg, event.source, event, certainChange = false)
             }
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                // A scrolling list recycles row views and swaps their text,
+                // which looks identical to real typing to the scan below.
+                // Suppress the scan while this is happening.
+                lastScrollTime = System.currentTimeMillis()
+                val pkg = event.packageName?.toString()
+                if (pkg != null) clearSeenTextFor(pkg)
+            }
             AccessibilityEvent.TYPE_VIEW_CLICKED,
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
                 handler.removeCallbacks(contentCheckRunnable)
@@ -79,9 +99,16 @@ class TypingAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun clearSeenTextFor(pkg: String) {
+        val prefix = "$pkg|"
+        lastSeenText.keys.filter { it.startsWith(prefix) }.forEach { lastSeenText.remove(it) }
+    }
+
     private fun checkFocusedField() {
         try {
             if (ownKeyboardIsShowing()) return
+            if (System.currentTimeMillis() - lastScrollTime < SCROLL_COOLDOWN_MS) return
+
             val root = rootInActiveWindow ?: return
             val pkg = root.packageName?.toString() ?: return
             if (pkg == packageName) return
@@ -92,7 +119,12 @@ class TypingAccessibilityService : AccessibilityService() {
                 return
             }
 
-            // No real EditText-style field: watch every text node for a change.
+            // No real EditText-style field. Only scan for a changed text node
+            // if the screen looks like a small, keypad-like layout — a long
+            // list (app drawer, feed, contacts) is skipped entirely.
+            val nodeCount = countTextNodes(root, 0, MAX_TEXT_NODES_FOR_SCAN + 1)
+            if (nodeCount > MAX_TEXT_NODES_FOR_SCAN) return
+
             val foundAnyText = scanForTextChanges(pkg, root)
             if (!foundAnyText && DEBUG_RAW_CAPTURE && pkg !in reportedNoTextApps) {
                 reportedNoTextApps.add(pkg)
@@ -101,6 +133,18 @@ class TypingAccessibilityService : AccessibilityService() {
         } catch (e: Exception) {
             // Window can vanish at any time; ignore.
         }
+    }
+
+    /** Counts nodes with non-empty text, stopping early once past [cap] (perf guard). */
+    private fun countTextNodes(node: AccessibilityNodeInfo?, depth: Int, cap: Int): Int {
+        if (node == null || depth > 25) return 0
+        var count = if (!node.text.isNullOrEmpty()) 1 else 0
+        if (count >= cap) return count
+        for (i in 0 until node.childCount) {
+            count += countTextNodes(node.getChild(i), depth + 1, cap - count)
+            if (count >= cap) return count
+        }
+        return count
     }
 
     private fun findEditable(node: AccessibilityNodeInfo?, depth: Int = 0): AccessibilityNodeInfo? {
