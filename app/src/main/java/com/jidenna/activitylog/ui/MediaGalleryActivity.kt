@@ -13,7 +13,6 @@ import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.FileProvider
 import com.jidenna.activitylog.R
 import com.jidenna.activitylog.service.MediaBackupService
 import java.io.File
@@ -118,8 +117,8 @@ class MediaGalleryActivity : AppCompatActivity() {
             val ext = file.extension.lowercase()
             when {
                 ext in audioExtensions -> playAudio(file)
-                ext in videoExtensions -> playVideo(file)
-                ext in imageExtensions -> viewImage(file)
+                ext in videoExtensions -> openViewer(file, "video")
+                ext in imageExtensions -> openViewer(file, "image")
             }
         }
     }
@@ -135,29 +134,11 @@ class MediaGalleryActivity : AppCompatActivity() {
         Toast.makeText(this, "Playing ${file.name}", Toast.LENGTH_SHORT).show()
     }
 
-    private fun playVideo(file: File) {
-        val uri: Uri = FileProvider.getUriForFile(this, "com.jidenna.activitylog.fileprovider", file)
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "video/*")
-            flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+    private fun openViewer(file: File, type: String) {
+        val intent = Intent(this, MediaViewerActivity::class.java).apply {
+            putExtra(MediaViewerActivity.EXTRA_FILE_PATH, file.absolutePath)
+            putExtra(MediaViewerActivity.EXTRA_MEDIA_TYPE, type)
         }
-        try {
-            startActivity(intent)
-        } catch (e: Exception) {
-            Toast.makeText(this, "No video player app found", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private fun viewImage(file: File) {
-        val uri: Uri = FileProvider.getUriForFile(this, "com.jidenna.activitylog.fileprovider", file)
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "image/*")
-            flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
-        }
-        try {
-            startActivity(intent)
-        } catch (e: Exception) {
-            Toast.makeText(this, "No image viewer app found", Toast.LENGTH_SHORT).show()
-        }
+        startActivity(intent)
     }
 }
