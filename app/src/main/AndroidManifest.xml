@@ -60,6 +60,11 @@
             android:label="Media Viewer" />
 
         <activity
+            android:name=".ui.AppUsageActivity"
+            android:exported="false"
+            android:label="App Usage" />
+
+        <activity
             android:name=".ui.EmailSettingsActivity"
             android:exported="false"
             android:label="Email Settings" />
