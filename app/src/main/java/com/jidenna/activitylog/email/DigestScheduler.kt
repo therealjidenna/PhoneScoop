@@ -21,7 +21,7 @@ class DigestAlarmReceiver : BroadcastReceiver() {
 
 object DigestScheduler {
     private const val REQUEST_CODE = 1001
-    private const val DIGEST_HOUR = 21
+    private const val DIGEST_HOUR = 0
 
     fun scheduleNext(context: Context) {
         val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
