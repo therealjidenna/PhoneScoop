@@ -8,6 +8,10 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
+import android.view.ActionMode
+import android.view.Menu
+import android.view.MenuItem
+import android.widget.AbsListView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.ListView
@@ -38,6 +42,9 @@ class MediaGalleryActivity : AppCompatActivity() {
     private val prefs by lazy { getSharedPreferences("media_gallery_prefs", Context.MODE_PRIVATE) }
     private var lastSeenAtOpen: Long = 0L
 
+    private val MENU_SHARE = 1
+    private val MENU_DELETE = 2
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_media_gallery)
@@ -51,6 +58,42 @@ class MediaGalleryActivity : AppCompatActivity() {
         // Read once per visit to this screen, so files stay tagged NEW while
         // you're still browsing — only updated (cleared) when you leave.
         lastSeenAtOpen = prefs.getLong("last_seen_ts", 0L)
+
+        listView.choiceMode = ListView.CHOICE_MODE_MULTIPLE_MODAL
+        listView.setMultiChoiceModeListener(object : AbsListView.MultiChoiceModeListener {
+            override fun onItemCheckedStateChanged(
+                mode: ActionMode, position: Int, id: Long, checked: Boolean
+            ) {
+                val count = listView.checkedItemCount
+                mode.title = "$count selected"
+            }
+
+            override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
+                menu.add(Menu.NONE, MENU_SHARE, 0, "Share")
+                menu.add(Menu.NONE, MENU_DELETE, 1, "Delete")
+                return true
+            }
+
+            override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean = false
+
+            override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
+                val checkedPositions = listView.checkedItemPositions
+                val selectedFiles = mutableListOf<File>()
+                for (i in 0 until checkedPositions.size()) {
+                    if (checkedPositions.valueAt(i)) {
+                        selectedFiles.add(mediaFiles[checkedPositions.keyAt(i)])
+                    }
+                }
+                when (item.itemId) {
+                    MENU_SHARE -> shareFiles(selectedFiles)
+                    MENU_DELETE -> confirmDeleteMultiple(selectedFiles)
+                }
+                mode.finish()
+                return true
+            }
+
+            override fun onDestroyActionMode(mode: ActionMode) {}
+        })
     }
 
     override fun onResume() {
@@ -118,7 +161,7 @@ class MediaGalleryActivity : AppCompatActivity() {
         if (mediaFiles.isEmpty()) {
             statusText.text = "No WhatsApp voice notes, videos, or images found yet. Open this screen again after new media arrives."
         } else {
-            statusText.text = "${mediaFiles.size} file(s) saved"
+            statusText.text = "${mediaFiles.size} file(s) saved. Long-press to select."
         }
 
         val labels = mediaFiles.map { f ->
@@ -135,9 +178,11 @@ class MediaGalleryActivity : AppCompatActivity() {
             "$newTag$kind — $time\n${f.name}"
         }
 
-        listView.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, labels)
+        listView.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_multiple_choice, labels)
 
         listView.setOnItemClickListener { _, _, position, _ ->
+            // Only fires for a plain tap outside selection mode (the list
+            // intercepts taps for checking items while a selection is active).
             val file = mediaFiles[position]
             val ext = file.extension.lowercase()
             when {
@@ -147,64 +192,82 @@ class MediaGalleryActivity : AppCompatActivity() {
             }
         }
 
-        listView.setOnItemLongClickListener { _, _, position, _ ->
-            showFileOptions(mediaFiles[position])
-            true
-        }
-
         if (preserveScroll) {
             listView.post { listView.setSelectionFromTop(firstVisiblePos, topOffset) }
         }
     }
 
-    private fun showFileOptions(file: File) {
-        AlertDialog.Builder(this)
-            .setTitle(file.name)
-            .setItems(arrayOf("Share", "Delete", "Cancel")) { dialog, which ->
-                when (which) {
-                    0 -> shareFile(file)
-                    1 -> confirmDelete(file)
-                }
-                dialog.dismiss()
-            }
-            .show()
-    }
-
-    private fun shareFile(file: File) {
-        val uri: Uri = FileProvider.getUriForFile(this, "com.jidenna.activitylog.fileprovider", file)
-        val mimeType = when (file.extension.lowercase()) {
+    private fun mimeTypeFor(file: File): String {
+        return when (file.extension.lowercase()) {
             in audioExtensions -> "audio/*"
             in videoExtensions -> "video/*"
             in imageExtensions -> "image/*"
             else -> "*/*"
         }
-        val intent = Intent(Intent.ACTION_SEND).apply {
+    }
+
+    private fun shareFiles(files: List<File>) {
+        if (files.isEmpty()) return
+        val uris = ArrayList<Uri>()
+        files.forEach { f ->
+            uris.add(FileProvider.getUriForFile(this, "com.jidenna.activitylog.fileprovider", f))
+        }
+        val distinctTypes = files.map { mimeTypeFor(it) }.distinct()
+        val mimeType = if (distinctTypes.size == 1) distinctTypes.first() else "*/*"
+
+        val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
             type = mimeType
-            putExtra(Intent.EXTRA_STREAM, uri)
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
             flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
         }
         try {
             startActivity(Intent.createChooser(intent, "Share via"))
         } catch (e: Exception) {
-            Toast.makeText(this, "No app found to share this file", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "No app found to share these files", Toast.LENGTH_SHORT).show()
         }
     }
 
-    private fun confirmDelete(file: File) {
+    private fun confirmDeleteMultiple(files: List<File>) {
+        if (files.isEmpty()) return
+        val message = if (files.size == 1) files[0].name else "${files.size} files"
         AlertDialog.Builder(this)
-            .setTitle("Delete this file?")
-            .setMessage(file.name)
-            .setPositiveButton("Delete") { _, _ ->
-                val deleted = try { file.delete() } catch (e: Exception) { false }
-                if (deleted) {
-                    Toast.makeText(this, "Deleted", Toast.LENGTH_SHORT).show()
-                    loadMedia(preserveScroll = true)
-                } else {
-                    Toast.makeText(this, "Couldn't delete this file", Toast.LENGTH_SHORT).show()
-                }
-            }
+            .setTitle("Delete?")
+            .setMessage(message)
+            .setPositiveButton("Delete") { _, _ -> deleteFiles(files) }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private fun deleteFiles(files: List<File>) {
+        var successCount = 0
+        val deletedNames = mutableListOf<String>()
+        files.forEach { f ->
+            val name = f.name
+            val backupDeleted = try { f.delete() } catch (e: Exception) { false }
+            // Also delete the original from WhatsApp's own folder, not just
+            // our backup copy, so it's actually gone from the phone.
+            val originalDeleted = MediaBackupService.deleteOriginal(this, name)
+            if (backupDeleted || originalDeleted) {
+                successCount++
+                deletedNames.add(name)
+            }
+        }
+        if (deletedNames.isNotEmpty()) {
+            markAsDeleted(deletedNames)
+        }
+        Toast.makeText(this, "Deleted $successCount file(s)", Toast.LENGTH_SHORT).show()
+        loadMedia(preserveScroll = true)
+    }
+
+    /** Records deleted filenames in shared prefs so MediaBackupService can
+     *  skip re-copying them from WhatsApp's live folder on the next backup
+     *  pass, instead of silently restoring what you just deleted. */
+    private fun markAsDeleted(fileNames: List<String>) {
+        val backupPrefs = getSharedPreferences("media_backup_prefs", Context.MODE_PRIVATE)
+        val current = backupPrefs.getStringSet("deleted_filenames", emptySet()) ?: emptySet()
+        val updated = HashSet(current)
+        updated.addAll(fileNames)
+        backupPrefs.edit().putStringSet("deleted_filenames", updated).apply()
     }
 
     private fun playAudio(file: File) {
