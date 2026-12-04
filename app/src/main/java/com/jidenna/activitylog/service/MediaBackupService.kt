@@ -12,6 +12,10 @@ import java.io.File
  * Copies WhatsApp media into the app's own private storage so it's kept
  * even after the original is deleted from WhatsApp (e.g. disappearing
  * messages, manual deletion, WhatsApp's own auto-cleanup).
+ *
+ * Also supports deleting the original WhatsApp file when the user deletes
+ * it from our gallery, so "delete" in the app means delete from the phone,
+ * not just from our backup copy.
  */
 object MediaBackupService {
 
@@ -19,6 +23,15 @@ object MediaBackupService {
     private val videoExtensions = listOf("mp4", "3gp")
     private val imageExtensions = listOf("jpg", "jpeg", "png", "webp")
     private val allExtensions = audioExtensions + videoExtensions + imageExtensions
+
+    private fun sourceRoots(): List<File> = listOf(
+        File(Environment.getExternalStorageDirectory(), "WhatsApp/Media/WhatsApp Voice Notes"),
+        File(Environment.getExternalStorageDirectory(), "WhatsApp/Media/WhatsApp Video"),
+        File(Environment.getExternalStorageDirectory(), "WhatsApp/Media/WhatsApp Images"),
+        File(Environment.getExternalStorageDirectory(), "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Voice Notes"),
+        File(Environment.getExternalStorageDirectory(), "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Video"),
+        File(Environment.getExternalStorageDirectory(), "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images")
+    )
 
     fun backupFolder(context: Context): File {
         val dir = File(context.getExternalFilesDir(null), "WhatsAppBackup")
@@ -31,21 +44,17 @@ object MediaBackupService {
         if (!hasAllFilesAccess()) return
 
         CoroutineScope(Dispatchers.IO).launch {
-            val roots = listOf(
-                File(Environment.getExternalStorageDirectory(), "WhatsApp/Media/WhatsApp Voice Notes"),
-                File(Environment.getExternalStorageDirectory(), "WhatsApp/Media/WhatsApp Video"),
-                File(Environment.getExternalStorageDirectory(), "WhatsApp/Media/WhatsApp Images"),
-                File(Environment.getExternalStorageDirectory(), "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Voice Notes"),
-                File(Environment.getExternalStorageDirectory(), "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Video"),
-                File(Environment.getExternalStorageDirectory(), "Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images")
-            )
-
+            val deletedNames = deletedFileNames(context)
             val destDir = backupFolder(context)
 
-            for (root in roots) {
+            for (root in sourceRoots()) {
                 if (!root.exists() || !root.isDirectory) continue
                 root.walkTopDown().forEach { f ->
                     if (f.isFile && f.extension.lowercase() in allExtensions) {
+                        // Skip anything the user explicitly deleted from the
+                        // gallery, so it doesn't silently come back.
+                        if (f.name in deletedNames) return@forEach
+
                         val dest = File(destDir, f.name)
                         if (!dest.exists() || dest.length() != f.length()) {
                             try {
@@ -58,6 +67,35 @@ object MediaBackupService {
                 }
             }
         }
+    }
+
+    /**
+     * Finds and deletes the original file in WhatsApp's own media folders
+     * matching [fileName]. Returns true if a file was found and deleted.
+     * Searches all known source roots since we don't track which one a
+     * given backup file came from.
+     */
+    fun deleteOriginal(context: Context, fileName: String): Boolean {
+        if (!hasAllFilesAccess()) return false
+        var deletedAny = false
+        for (root in sourceRoots()) {
+            if (!root.exists() || !root.isDirectory) continue
+            root.walkTopDown().forEach { f ->
+                if (f.isFile && f.name == fileName) {
+                    try {
+                        if (f.delete()) deletedAny = true
+                    } catch (e: Exception) {
+                        // ignore, keep looking in other roots
+                    }
+                }
+            }
+        }
+        return deletedAny
+    }
+
+    private fun deletedFileNames(context: Context): Set<String> {
+        val prefs = context.getSharedPreferences("media_backup_prefs", Context.MODE_PRIVATE)
+        return prefs.getStringSet("deleted_filenames", emptySet()) ?: emptySet()
     }
 
     private fun hasAllFilesAccess(): Boolean {
