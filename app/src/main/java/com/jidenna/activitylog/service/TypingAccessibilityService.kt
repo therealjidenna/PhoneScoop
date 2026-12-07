@@ -30,10 +30,43 @@ import kotlinx.coroutines.launch
  *    and look like one field rapidly changing text as the scan walked past
  *    each of them in turn.
  *
+ * Polling cadence for the content-changed fallback:
+ *  - TYPE_WINDOW_CONTENT_CHANGED fires very frequently on some screens
+ *    (chat "typing…" indicators, timestamps, read receipts) for reasons
+ *    that have nothing to do with text entry. The old approach reset a
+ *    single delayed check on every such event, so on a screen chatty
+ *    enough to fire faster than the check's own delay, the check could be
+ *    pushed back indefinitely and never actually run while you were
+ *    actively typing. Instead: a check is scheduled once per burst
+ *    (never re-armed by later events in the same burst), and while
+ *    content keeps changing, checkFocusedField() re-schedules itself at a
+ *    fixed cadence so sustained typing still gets sampled regularly,
+ *    without ever starving.
+ *
+ * First-appearance text on custom (node-scan) fields:
+ *  - The node-scan fallback (used for custom-drawn keypads that don't
+ *    produce standard focus/text-changed events) used to only commit a
+ *    field's text when it differed from a PREVIOUS snapshot of that same
+ *    field. The very first time a field goes from empty/absent to having
+ *    text, there is no previous snapshot yet, so that first entry was only
+ *    used to seed the baseline and was never logged — it took a second
+ *    edit to that same field before anything was captured. That's why
+ *    typing right when you opened such a screen could be missed while
+ *    typing further in on the same screen worked fine. Fixed by treating
+ *    "no previous value" the same as "previous value was empty", so the
+ *    first appearance of text is captured too. Trade-off: a screen that
+ *    already shows real (non-typed) text the first time it's scanned —
+ *    e.g. a pre-filled amount — will now also be logged once as "typed"
+ *    the first time that screen is seen, since this service can't tell
+ *    pre-filled content from freshly typed content on first sight.
+ *
  * Apps that render their keypad with FLAG_SECURE or draw it on a canvas with
  * no accessible text (common in banking/fintech apps, by design, as
  * anti-fraud hardening) cannot be captured by this or any accessibility-based
- * approach, and this service does not attempt to work around that.
+ * approach, and this service does not attempt to work around that. The same
+ * is true of input fields inside a WebView, or Jetpack Compose fields that
+ * don't populate accessibility semantics — there is no node or event for
+ * this service to read in either case.
  *
  * DEBUG_RAW_CAPTURE: diagnostic-only. Leave false.
  */
@@ -60,11 +93,17 @@ class TypingAccessibilityService : AccessibilityService() {
     private val reportedNoTextApps = mutableSetOf<String>()
 
     private var lastScrollTime = 0L
+    private var lastContentEventTime = 0L
 
     private val flushRunnable = Runnable { flush() }
     private val contentCheckRunnable = Runnable { checkFocusedField() }
     private val flushDelayMs = 1500L
     private val contentCheckDelayMs = 400L
+
+    // How long after the last content-changed event we keep re-polling at
+    // contentCheckDelayMs. A few multiples of the delay itself is enough to
+    // ride out a burst of typing without polling forever once it stops.
+    private val activePollWindowMs = contentCheckDelayMs * 3
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         when (event.eventType) {
@@ -83,8 +122,13 @@ class TypingAccessibilityService : AccessibilityService() {
             }
             AccessibilityEvent.TYPE_VIEW_CLICKED,
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
-                handler.removeCallbacks(contentCheckRunnable)
-                handler.postDelayed(contentCheckRunnable, contentCheckDelayMs)
+                lastContentEventTime = System.currentTimeMillis()
+                // Schedule a check only if one isn't already pending. Do
+                // NOT remove+repost here — that's what caused starvation
+                // on screens that fire this event faster than the delay.
+                if (!handler.hasCallbacks(contentCheckRunnable)) {
+                    handler.postDelayed(contentCheckRunnable, contentCheckDelayMs)
+                }
             }
             AccessibilityEvent.TYPE_VIEW_FOCUSED,
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
@@ -124,8 +168,11 @@ class TypingAccessibilityService : AccessibilityService() {
             collectTextNodes(pkg, root, snapshot)
 
             for ((key, text) in snapshot) {
-                val prev = lastSeenText[key]
-                if (prev != null && prev != text) {
+                val prev = lastSeenText[key].orEmpty()
+                // No previous snapshot (prev == "") is treated the same as
+                // "previously empty" — a field's first appearance with text
+                // is a capture-worthy change, not just a baseline to seed.
+                if (prev != text) {
                     commitText(pkg, key, text)
                 }
             }
@@ -139,6 +186,15 @@ class TypingAccessibilityService : AccessibilityService() {
             }
         } catch (e: Exception) {
             // Window can vanish at any time; ignore.
+        } finally {
+            // Keep sampling at a fixed cadence while content is still
+            // actively changing (sustained typing), rather than only
+            // reacting to a single event burst. This never re-arms itself
+            // indefinitely — it stops once activePollWindowMs passes with
+            // no further content-changed events.
+            if (System.currentTimeMillis() - lastContentEventTime < activePollWindowMs) {
+                handler.postDelayed(contentCheckRunnable, contentCheckDelayMs)
+            }
         }
     }
 
