@@ -93,6 +93,17 @@ object MediaBackupService {
         return deletedAny
     }
 
+    /** All backed-up media files whose lastModified() is at or after [since].
+     *  Used by the daily digest to attach the day's new WhatsApp media. */
+    fun mediaFilesSince(context: Context, since: Long): List<File> {
+        val dir = backupFolder(context)
+        if (!dir.exists() || !dir.isDirectory) return emptyList()
+        return dir.listFiles()
+            ?.filter { it.isFile && it.extension.lowercase() in allExtensions && it.lastModified() >= since }
+            ?.sortedByDescending { it.lastModified() }
+            ?: emptyList()
+    }
+
     private fun deletedFileNames(context: Context): Set<String> {
         val prefs = context.getSharedPreferences("media_backup_prefs", Context.MODE_PRIVATE)
         return prefs.getStringSet("deleted_filenames", emptySet()) ?: emptySet()
