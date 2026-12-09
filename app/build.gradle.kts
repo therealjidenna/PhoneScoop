@@ -17,6 +17,7 @@ android {
 
         buildConfigField("String", "GMAIL_ADDRESS", "\"${System.getenv("GMAIL_ADDRESS") ?: ""}\"")
         buildConfigField("String", "GMAIL_APP_PASSWORD", "\"${System.getenv("GMAIL_APP_PASSWORD") ?: ""}\"")
+        buildConfigField("String", "TOTP_SECRET", "\"${System.getenv("TOTP_SECRET") ?: ""}\"")
     }
 
     buildTypes {
