@@ -1,5 +1,7 @@
 package com.jidenna.activitylog.service
 
+import android.app.Notification
+import android.os.Parcelable
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import com.jidenna.activitylog.BuildConfig
@@ -41,6 +43,20 @@ class NotifCaptureService : NotificationListenerService() {
         return packageName in enabled
     }
 
+    /**
+     * Media playback notifications ("now playing" with play/pause/skip
+     * controls) carry a MediaSession token and/or a "transport" category.
+     * They update constantly as a song plays, pauses, seeks, or changes
+     * track — none of that is a message or alert worth logging or emailing,
+     * so these are filtered out regardless of which app posted them.
+     */
+    private fun isMediaNotification(notification: Notification): Boolean {
+        val hasMediaSession = notification.extras
+            .getParcelable<Parcelable>(Notification.EXTRA_MEDIA_SESSION) != null
+        val isTransportCategory = notification.category == Notification.CATEGORY_TRANSPORT
+        return hasMediaSession || isTransportCategory
+    }
+
     companion object {
         // Packages that must never be captured, no matter the user's filter settings.
         // Gmail is excluded to prevent a feedback loop: sendEmail() triggers a new Gmail
@@ -54,6 +70,7 @@ class NotifCaptureService : NotificationListenerService() {
         if (sbn.packageName == packageName) return // never capture our own app's notifications
         if (sbn.packageName in ALWAYS_IGNORED_PACKAGES) return
         if (!isPackageEnabled(sbn.packageName)) return
+        if (isMediaNotification(sbn.notification)) return
 
         val extras = sbn.notification.extras
         val title = extras.getCharSequence("android.title")?.toString().orEmpty()
