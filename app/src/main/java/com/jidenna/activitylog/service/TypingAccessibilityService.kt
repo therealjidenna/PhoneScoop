@@ -16,24 +16,14 @@ import kotlinx.coroutines.launch
  * Captures typed text system-wide: Gboard, in-app keyboards (any app, via
  * normal text-changed events on a real EditText-style field), and custom
  * display-only keypads (dialer, PIN pads) for a small, explicit allowlist
- * of apps only.
+ * of apps only (see GENERIC_KEYPAD_PACKAGES).
  *
- * The "no real input field, scan every text node for a change" fallback
- * used to run for every app. That caused false positives whenever an app's
- * own content changed for reasons that have nothing to do with typing —
- * scrolling a list (recycled rows), switching tabs, or live data updating
- * on its own (e.g. live sports scores/commentary) all look identical to
- * "a display field changed" from the accessibility API's point of view.
- * So that fallback is now restricted to GENERIC_KEYPAD_PACKAGES, apps we've
- * actually confirmed need it. Add a package here only after confirming (via
- * DEBUG_RAW_CAPTURE) that it draws a keypad with no real input field.
- *
- * Apps that render their keypad with FLAG_SECURE or draw it on a canvas with
- * no accessible text (common in banking/fintech apps, by design, as
- * anti-fraud hardening) cannot be captured by this or any accessibility-based
- * approach, and this service does not attempt to work around that.
- *
- * DEBUG_RAW_CAPTURE: diagnostic-only. Leave false.
+ * For a known set of messaging apps, also tries to detect the conversation
+ * / contact name shown on screen at the moment you send, and labels the
+ * entry "To: <name> — <message>" so sent messages show who they went to,
+ * matching NotifCaptureService's "From: <name> — <message>" for received
+ * ones. Detection is best-effort: if no name can be found, the message is
+ * still logged, just without the "To:" prefix.
  */
 class TypingAccessibilityService : AccessibilityService() {
 
@@ -54,6 +44,27 @@ class TypingAccessibilityService : AccessibilityService() {
             "com.oneplus.dialer",
             "com.oppo.dialer",
             "com.coloros.phonemanager"
+        )
+
+        // Apps where we attempt to detect "who this was sent to" from the
+        // on-screen conversation title. Restricted to known messaging apps
+        // so a browser search bar, for instance, never gets a bogus "To:".
+        private val MESSAGING_PACKAGES = setOf(
+            "com.whatsapp",
+            "com.whatsapp.w4b",
+            "com.google.android.apps.messaging",
+            "org.telegram.messenger",
+            "com.facebook.orca",
+            "com.instagram.android",
+            "org.thoughtcrime.securesms"
+        )
+
+        // Known exact view IDs for the conversation/contact title, where we
+        // know them. Apps not listed here fall back to a generic toolbar
+        // title search instead.
+        private val CONVERSATION_TITLE_IDS = mapOf(
+            "com.whatsapp" to "com.whatsapp:id/conversation_contact_name",
+            "com.whatsapp.w4b" to "com.whatsapp.w4b:id/conversation_contact_name"
         )
     }
 
@@ -291,6 +302,34 @@ class TypingAccessibilityService : AccessibilityService() {
         }
     }
 
+    /** Best-effort lookup of the conversation/contact name on screen, used
+     *  to label sent messages as "To: <name>". Tries a known exact view ID
+     *  first (confirmed for WhatsApp), then falls back to the first text
+     *  found inside a Toolbar/ActionBar-like view for other messaging apps. */
+    private fun findConversationTitle(pkg: String, root: AccessibilityNodeInfo): String? {
+        CONVERSATION_TITLE_IDS[pkg]?.let { id ->
+            val found = root.findAccessibilityNodeInfosByViewId(id)?.firstOrNull()?.text?.toString()
+            if (!found.isNullOrBlank()) return found
+        }
+        return findToolbarTitle(root, 0)
+    }
+
+    private fun findToolbarTitle(node: AccessibilityNodeInfo?, depth: Int): String? {
+        if (node == null || depth > 15) return null
+        val cls = node.className?.toString().orEmpty()
+        if (cls.contains("Toolbar", ignoreCase = true) || cls.contains("ActionBar", ignoreCase = true)) {
+            for (i in 0 until node.childCount) {
+                val childText = node.getChild(i)?.text?.toString()
+                if (!childText.isNullOrBlank()) return childText
+            }
+        }
+        for (i in 0 until node.childCount) {
+            val found = findToolbarTitle(node.getChild(i), depth + 1)
+            if (found != null) return found
+        }
+        return null
+    }
+
     private fun logRawDebug(pkg: String, reason: String) {
         scope.launch {
             AppDatabase.get(applicationContext).activityDao().insert(
@@ -313,12 +352,23 @@ class TypingAccessibilityService : AccessibilityService() {
         pendingFieldKey = null
         if (text.isBlank() || pkg == null) return
 
+        val finalContent = if (pkg in MESSAGING_PACKAGES) {
+            val title = try {
+                rootInActiveWindow?.let { findConversationTitle(pkg, it) }
+            } catch (e: Exception) {
+                null
+            }
+            if (!title.isNullOrBlank()) "To: $title — $text" else text
+        } else {
+            text
+        }
+
         scope.launch {
             AppDatabase.get(applicationContext).activityDao().insert(
                 ActivityEntry(
                     type = "typed",
                     source = pkg,
-                    content = text,
+                    content = finalContent,
                     timestamp = System.currentTimeMillis()
                 )
             )
