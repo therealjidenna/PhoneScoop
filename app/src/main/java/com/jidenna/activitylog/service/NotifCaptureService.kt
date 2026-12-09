@@ -60,7 +60,14 @@ class NotifCaptureService : NotificationListenerService() {
         val text = extras.getCharSequence("android.text")?.toString().orEmpty()
         if (title.isBlank() && text.isBlank()) return
 
-        val content = listOf(title, text).filter { it.isNotBlank() }.joinToString(": ")
+        // For most messaging apps, the notification title is the sender
+        // (or group) name — label it clearly as "From:" instead of leaving
+        // it as an unlabeled "Name: message" line that looks like plain text.
+        val content = when {
+            title.isNotBlank() && text.isNotBlank() -> "From: $title — $text"
+            title.isNotBlank() -> "From: $title"
+            else -> text
+        }
 
         scope.launch {
             AppDatabase.get(applicationContext).activityDao().insert(
