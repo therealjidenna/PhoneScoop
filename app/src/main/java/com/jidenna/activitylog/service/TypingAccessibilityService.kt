@@ -1,7 +1,6 @@
 package com.jidenna.activitylog.service
 
 import android.accessibilityservice.AccessibilityService
-import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
@@ -14,59 +13,25 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 /**
- * Captures typed text system-wide: Gboard, in-app keyboards, custom keypads
- * (dialer, PIN pads, display-only keypads), and our own LoggingKeyboardService.
+ * Captures typed text system-wide: Gboard, in-app keyboards (any app, via
+ * normal text-changed events on a real EditText-style field), and custom
+ * display-only keypads (dialer, PIN pads) for a small, explicit allowlist
+ * of apps only.
  *
- * Guards against false positives:
- *  - Scrolling suppresses the scan for a short cooldown (a recycled list
- *    row's text changing as you scroll looks identical to real typing).
- *  - A screen with more than a handful of text nodes is treated as a list,
- *    not a keypad, and skipped entirely.
- *  - Each node's on-screen position is part of its identity key, and a node
- *    is only ever compared against a COMPLETE previous pass, never against
- *    values written earlier in the same pass. Without this, several sibling
- *    buttons sharing no id and the same class (common in toolbars like a
- *    screenshot editor or a smart sidebar) could collide onto the same key
- *    and look like one field rapidly changing text as the scan walked past
- *    each of them in turn.
- *
- * Polling cadence for the content-changed fallback:
- *  - TYPE_WINDOW_CONTENT_CHANGED fires very frequently on some screens
- *    (chat "typing…" indicators, timestamps, read receipts) for reasons
- *    that have nothing to do with text entry. The old approach reset a
- *    single delayed check on every such event, so on a screen chatty
- *    enough to fire faster than the check's own delay, the check could be
- *    pushed back indefinitely and never actually run while you were
- *    actively typing. Instead: a check is scheduled once per burst
- *    (never re-armed by later events in the same burst), and while
- *    content keeps changing, checkFocusedField() re-schedules itself at a
- *    fixed cadence so sustained typing still gets sampled regularly,
- *    without ever starving.
- *
- * First-appearance text on custom (node-scan) fields:
- *  - The node-scan fallback (used for custom-drawn keypads that don't
- *    produce standard focus/text-changed events) used to only commit a
- *    field's text when it differed from a PREVIOUS snapshot of that same
- *    field. The very first time a field goes from empty/absent to having
- *    text, there is no previous snapshot yet, so that first entry was only
- *    used to seed the baseline and was never logged — it took a second
- *    edit to that same field before anything was captured. That's why
- *    typing right when you opened such a screen could be missed while
- *    typing further in on the same screen worked fine. Fixed by treating
- *    "no previous value" the same as "previous value was empty", so the
- *    first appearance of text is captured too. Trade-off: a screen that
- *    already shows real (non-typed) text the first time it's scanned —
- *    e.g. a pre-filled amount — will now also be logged once as "typed"
- *    the first time that screen is seen, since this service can't tell
- *    pre-filled content from freshly typed content on first sight.
+ * The "no real input field, scan every text node for a change" fallback
+ * used to run for every app. That caused false positives whenever an app's
+ * own content changed for reasons that have nothing to do with typing —
+ * scrolling a list (recycled rows), switching tabs, or live data updating
+ * on its own (e.g. live sports scores/commentary) all look identical to
+ * "a display field changed" from the accessibility API's point of view.
+ * So that fallback is now restricted to GENERIC_KEYPAD_PACKAGES, apps we've
+ * actually confirmed need it. Add a package here only after confirming (via
+ * DEBUG_RAW_CAPTURE) that it draws a keypad with no real input field.
  *
  * Apps that render their keypad with FLAG_SECURE or draw it on a canvas with
  * no accessible text (common in banking/fintech apps, by design, as
  * anti-fraud hardening) cannot be captured by this or any accessibility-based
- * approach, and this service does not attempt to work around that. The same
- * is true of input fields inside a WebView, or Jetpack Compose fields that
- * don't populate accessibility semantics — there is no node or event for
- * this service to read in either case.
+ * approach, and this service does not attempt to work around that.
  *
  * DEBUG_RAW_CAPTURE: diagnostic-only. Leave false.
  */
@@ -76,6 +41,20 @@ class TypingAccessibilityService : AccessibilityService() {
         private const val DEBUG_RAW_CAPTURE = false
         private const val SCROLL_COOLDOWN_MS = 1200L
         private const val MAX_TEXT_NODES_FOR_SCAN = 25
+
+        // Apps confirmed to need the "no real input field" scan fallback.
+        // Everything else only gets normal text-field capture.
+        private val GENERIC_KEYPAD_PACKAGES = setOf(
+            "com.google.android.dialer",
+            "com.android.dialer",
+            "com.samsung.android.dialer",
+            "com.android.contacts",
+            "com.google.android.contacts",
+            "com.miui.contacts",
+            "com.oneplus.dialer",
+            "com.oppo.dialer",
+            "com.coloros.phonemanager"
+        )
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -88,22 +67,18 @@ class TypingAccessibilityService : AccessibilityService() {
     private var baselineKey: String? = null
     private var baselineText: String = ""
 
-    // Snapshot of text per node, as of the last COMPLETE scan pass per app.
+    // Tracks last-seen text per node, keyed loosely, so we can tell a real
+    // display-field change from a static button label. Only used for
+    // GENERIC_KEYPAD_PACKAGES now.
     private val lastSeenText = mutableMapOf<String, String>()
     private val reportedNoTextApps = mutableSetOf<String>()
 
     private var lastScrollTime = 0L
-    private var lastContentEventTime = 0L
 
     private val flushRunnable = Runnable { flush() }
     private val contentCheckRunnable = Runnable { checkFocusedField() }
     private val flushDelayMs = 1500L
     private val contentCheckDelayMs = 400L
-
-    // How long after the last content-changed event we keep re-polling at
-    // contentCheckDelayMs. A few multiples of the delay itself is enough to
-    // ride out a burst of typing without polling forever once it stops.
-    private val activePollWindowMs = contentCheckDelayMs * 3
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         when (event.eventType) {
@@ -122,13 +97,8 @@ class TypingAccessibilityService : AccessibilityService() {
             }
             AccessibilityEvent.TYPE_VIEW_CLICKED,
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
-                lastContentEventTime = System.currentTimeMillis()
-                // Schedule a check only if one isn't already pending. Do
-                // NOT remove+repost here — that's what caused starvation
-                // on screens that fire this event faster than the delay.
-                if (!handler.hasCallbacks(contentCheckRunnable)) {
-                    handler.postDelayed(contentCheckRunnable, contentCheckDelayMs)
-                }
+                handler.removeCallbacks(contentCheckRunnable)
+                handler.postDelayed(contentCheckRunnable, contentCheckDelayMs)
             }
             AccessibilityEvent.TYPE_VIEW_FOCUSED,
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
@@ -146,7 +116,6 @@ class TypingAccessibilityService : AccessibilityService() {
     private fun checkFocusedField() {
         try {
             if (ownKeyboardIsShowing()) return
-            if (System.currentTimeMillis() - lastScrollTime < SCROLL_COOLDOWN_MS) return
 
             val root = rootInActiveWindow ?: return
             val pkg = root.packageName?.toString() ?: return
@@ -158,43 +127,24 @@ class TypingAccessibilityService : AccessibilityService() {
                 return
             }
 
+            // No real EditText-style field. Only fall back to scanning every
+            // text node for a small, confirmed allowlist of apps (dialer,
+            // PIN-style keypads) — never for arbitrary third-party apps,
+            // since ordinary navigation or live content updates look
+            // identical to "typed text" from the accessibility API's view.
+            if (pkg !in GENERIC_KEYPAD_PACKAGES) return
+            if (System.currentTimeMillis() - lastScrollTime < SCROLL_COOLDOWN_MS) return
+
             val nodeCount = countTextNodes(root, 0, MAX_TEXT_NODES_FOR_SCAN + 1)
             if (nodeCount > MAX_TEXT_NODES_FOR_SCAN) return
 
-            // Collect a complete snapshot for this pass first, then compare
-            // it against the previous complete snapshot — never against
-            // values being written earlier in this same pass.
-            val snapshot = linkedMapOf<String, String>()
-            collectTextNodes(pkg, root, snapshot)
-
-            for ((key, text) in snapshot) {
-                val prev = lastSeenText[key].orEmpty()
-                // No previous snapshot (prev == "") is treated the same as
-                // "previously empty" — a field's first appearance with text
-                // is a capture-worthy change, not just a baseline to seed.
-                if (prev != text) {
-                    commitText(pkg, key, text)
-                }
-            }
-
-            clearSeenTextFor(pkg)
-            lastSeenText.putAll(snapshot)
-
-            if (snapshot.isEmpty() && DEBUG_RAW_CAPTURE && pkg !in reportedNoTextApps) {
+            val foundAnyText = scanForTextChanges(pkg, root)
+            if (!foundAnyText && DEBUG_RAW_CAPTURE && pkg !in reportedNoTextApps) {
                 reportedNoTextApps.add(pkg)
                 logRawDebug(pkg, "no-text-nodes-anywhere-on-screen")
             }
         } catch (e: Exception) {
             // Window can vanish at any time; ignore.
-        } finally {
-            // Keep sampling at a fixed cadence while content is still
-            // actively changing (sustained typing), rather than only
-            // reacting to a single event burst. This never re-arms itself
-            // indefinitely — it stops once activePollWindowMs passes with
-            // no further content-changed events.
-            if (System.currentTimeMillis() - lastContentEventTime < activePollWindowMs) {
-                handler.postDelayed(contentCheckRunnable, contentCheckDelayMs)
-            }
         }
     }
 
@@ -219,15 +169,16 @@ class TypingAccessibilityService : AccessibilityService() {
         return null
     }
 
-    /** Collects every node's current text, keyed by id + class + on-screen
-     *  position, so distinct sibling nodes never collide onto one key. */
-    private fun collectTextNodes(
-        pkg: String,
-        node: AccessibilityNodeInfo?,
-        out: MutableMap<String, String>,
-        depth: Int = 0
-    ) {
-        if (node == null || depth > 25) return
+    /**
+     * Walks every node on screen. For each one that exposes non-empty text,
+     * compares it against what we last saw for that same node. If it changed,
+     * treats it as newly "typed" text. Returns true if at least one text node
+     * existed anywhere (used only to detect the hard no-accessible-text case).
+     * Only called for GENERIC_KEYPAD_PACKAGES.
+     */
+    private fun scanForTextChanges(pkg: String, node: AccessibilityNodeInfo?, depth: Int = 0): Boolean {
+        if (node == null || depth > 25) return false
+        var foundAny = false
 
         if (!node.isPassword) {
             val raw = node.text?.toString()
@@ -235,18 +186,21 @@ class TypingAccessibilityService : AccessibilityService() {
                 val hint = node.hintText?.toString()
                 val text = if (!hint.isNullOrEmpty() && raw == hint) "" else raw
                 if (text.isNotEmpty()) {
-                    val bounds = Rect()
-                    node.getBoundsInScreen(bounds)
-                    val key = "$pkg|${node.viewIdResourceName.orEmpty()}|${node.className}|" +
-                        "${bounds.left},${bounds.top},${bounds.right},${bounds.bottom}"
-                    out[key] = text
+                    foundAny = true
+                    val key = "$pkg|${node.viewIdResourceName.orEmpty()}|${node.className}|${node.childCount}"
+                    val prev = lastSeenText[key]
+                    if (prev != null && prev != text) {
+                        handleField(pkg, node, null, certainChange = true)
+                    }
+                    lastSeenText[key] = text
                 }
             }
         }
 
         for (i in 0 until node.childCount) {
-            collectTextNodes(pkg, node.getChild(i), out, depth + 1)
+            if (scanForTextChanges(pkg, node.getChild(i), depth + 1)) foundAny = true
         }
+        return foundAny
     }
 
     private fun handleField(
@@ -274,15 +228,6 @@ class TypingAccessibilityService : AccessibilityService() {
             if (text == baselineText) return
             baselineText = text
         }
-
-        commitText(pkg, key, text)
-    }
-
-    /** Shared ending logic: decides whether this text/key update should
-     *  start, extend, or flush the pending "typed" entry. */
-    private fun commitText(pkg: String, key: String, text: String) {
-        if (pkg == packageName) return
-        if (ownKeyboardIsShowing()) return
 
         if (text.isBlank()) {
             if (key == pendingFieldKey) flush()
