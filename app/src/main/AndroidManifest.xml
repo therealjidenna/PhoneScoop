@@ -60,6 +60,11 @@
             android:label="Media Viewer" />
 
         <activity
+            android:name=".ui.PhotoGalleryActivity"
+            android:exported="false"
+            android:label="All Photos" />
+
+        <activity
             android:name=".ui.AppUsageActivity"
             android:exported="false"
             android:label="App Usage" />
