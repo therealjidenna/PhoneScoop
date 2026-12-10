@@ -59,6 +59,9 @@ class MainActivity : AppCompatActivity() {
         findViewById<android.widget.Button>(R.id.btn_view_media).setOnClickListener {
             startActivity(Intent(this, MediaGalleryActivity::class.java))
         }
+        findViewById<android.widget.Button>(R.id.btn_view_photos).setOnClickListener {
+            startActivity(Intent(this, PhotoGalleryActivity::class.java))
+        }
         findViewById<android.widget.Button>(R.id.btn_app_usage).setOnClickListener {
             startActivity(Intent(this, AppUsageActivity::class.java))
         }
