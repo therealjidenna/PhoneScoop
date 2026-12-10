@@ -86,7 +86,7 @@ class MediaWatchService : Service() {
         }
         return NotificationCompat.Builder(this, channelId)
             .setContentTitle("Activity Log")
-            .setContentText("Watching for new WhatsApp media")
+            .setContentText("Watching for new Inns")
             .setSmallIcon(R.mipmap.ic_launcher)
             .setPriority(NotificationCompat.PRIORITY_MIN)
             .setOngoing(true)
