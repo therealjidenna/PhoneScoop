@@ -1,11 +1,9 @@
 package com.jidenna.activitylog.ui
 
-import android.app.AppOpsManager
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
-import android.os.Process
 import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
@@ -19,7 +17,6 @@ import com.jidenna.activitylog.data.ActivityEntry
 import com.jidenna.activitylog.data.AppDatabase
 import com.jidenna.activitylog.email.DigestScheduler
 import com.jidenna.activitylog.service.MediaWatchService
-import com.jidenna.activitylog.service.UsagePollService
 import kotlinx.coroutines.launch
 import androidx.lifecycle.lifecycleScope
 import java.text.SimpleDateFormat
@@ -41,9 +38,6 @@ class MainActivity : AppCompatActivity() {
         listView = findViewById(R.id.entry_list)
         searchBox = findViewById(R.id.search_box)
 
-        findViewById<android.widget.Button>(R.id.btn_usage_access).setOnClickListener {
-            startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
-        }
         findViewById<android.widget.Button>(R.id.btn_notif_access).setOnClickListener {
             startActivity(Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"))
         }
@@ -61,9 +55,6 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<android.widget.Button>(R.id.btn_view_photos).setOnClickListener {
             startActivity(Intent(this, PhotoGalleryActivity::class.java))
-        }
-        findViewById<android.widget.Button>(R.id.btn_app_usage).setOnClickListener {
-            startActivity(Intent(this, AppUsageActivity::class.java))
         }
 
         findViewById<android.widget.Button>(R.id.btn_device_admin).setOnClickListener {
@@ -103,21 +94,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (hasUsageAccess()) {
-            UsagePollService.pollOnce(this)
-        }
         if (hasAllFilesAccess()) {
             MediaWatchService.start(this)
         }
         loadEntries("")
-    }
-
-    private fun hasUsageAccess(): Boolean {
-        val appOps = getSystemService(APP_OPS_SERVICE) as AppOpsManager
-        val mode = appOps.unsafeCheckOpNoThrow(
-            AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName
-        )
-        return mode == AppOpsManager.MODE_ALLOWED
     }
 
     private fun hasAllFilesAccess(): Boolean {
